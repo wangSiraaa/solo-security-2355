@@ -55,6 +55,13 @@ class Desk:
         self.pool: Dict[str, int] = dict(chapter_credits)
         self.total: Dict[str, int] = dict(chapter_credits)
         self.leases: Dict[str, LeaseRecord] = {}
+        # Borrower-indexed search ("the librarian's borrower lookup"). A real
+        # erasure must make a departed person unfindable here; the cancellation
+        # service rewrites/removes these links instead of deleting obligations.
+        self.borrower_index: Dict[str, List[str]] = {}
+        # Borrowers the desk must no longer issue to (erased, or withdrawn by a
+        # guardian). Keyed by the identity known at issue time.
+        self.blocked_borrowers: Dict[str, str] = {}
         self._seq = itertools.count(1)
         self._rseq = itertools.count(1)
         self._audit: List[str] = []
@@ -82,6 +89,69 @@ class Desk:
             for ch in self.total
         }
 
+    # ------------------------------------------------- borrower search / block
+    def _index_lease(self, lease: Lease) -> None:
+        self.borrower_index.setdefault(lease.borrower_id, []).append(lease.lease_id)
+
+    def search_by_borrower(self, borrower_id: str) -> List[LeaseRecord]:
+        """The librarian's borrower search. Returns [] for an erased identity."""
+        return [
+            self.leases[lid]
+            for lid in self.borrower_index.get(borrower_id, [])
+            if lid in self.leases
+        ]
+
+    def block_borrower(self, borrower_id: str, reason: str) -> None:
+        """Refuse every future issue for this identity (erasure / withdrawal)."""
+        if borrower_id not in self.blocked_borrowers:
+            self.blocked_borrowers[borrower_id] = reason
+            self._log(f"BLOCK borrower={borrower_id} reason={reason}")
+
+    def is_blocked(self, borrower_id: str) -> bool:
+        return borrower_id in self.blocked_borrowers
+
+    def anonymize_lease(
+        self, lease_id: str, pseudonymous_id: str
+    ) -> Optional[LeaseRecord]:
+        """Detach a lease from a person.
+
+        The obligation (chapter, device, counters, reservation) is kept exactly
+        as it was -- only the borrower link is rewritten to an opaque marker and
+        re-signed, and the personal search index entry is removed. No credit is
+        moved, so chapter conservation is untouched.
+        """
+        rec = self.leases.get(lease_id)
+        if rec is None:
+            return None
+        old = rec.lease
+        if old.borrower_id == pseudonymous_id:
+            return rec
+        anon = replace(old, borrower_id=pseudonymous_id)
+        anon = replace(anon, signature=mac(TOY_DESK_SECRET, anon.payload()))
+        rec.lease = anon
+
+        ids = self.borrower_index.get(old.borrower_id)
+        if ids is not None:
+            ids[:] = [lid for lid in ids if lid != lease_id]
+            if not ids:
+                del self.borrower_index[old.borrower_id]
+        self._index_lease(anon)
+        self._log(
+            f"ANONYMIZE {lease_id} borrower={old.borrower_id}-> {pseudonymous_id}"
+        )
+        return rec
+
+    def scrub_borrower_from_audit(self, borrower_id: str) -> int:
+        """Rewrite the personal name inside historic audit lines into a marker."""
+        n = 0
+        for i, line in enumerate(self._audit):
+            if f"borrower={borrower_id}" in line:
+                self._audit[i] = line.replace(
+                    f"borrower={borrower_id}", "borrower=<erased>"
+                )
+                n += 1
+        return n
+
     # ----------------------------------------------------------------- issue
     def issue_lease(
         self,
@@ -94,6 +164,19 @@ class Desk:
     ) -> DeskResult:
         if chapter_id not in self.pool:
             return DeskResult(False, f"unknown chapter {chapter_id!r}")
+
+        if borrower_id in self.blocked_borrowers:
+            # Do not write the (possibly already erased) identity into the
+            # searchable audit trail; log only that a blocked identity tried.
+            self._log(
+                f"REFUSE issue for blocked borrower=<blocked> "
+                f"reason={self.blocked_borrowers[borrower_id]}"
+            )
+            return DeskResult(
+                False,
+                "refused: this identity may no longer hold a lease "
+                f"({self.blocked_borrowers[borrower_id]})",
+            )
 
         if scope == LeaseScope.FRONT_PREVIEW:
             # Preview-only borrowers consume NO normal credits and get no cache.
@@ -128,6 +211,7 @@ class Desk:
         lease = replace(lease, signature=mac(TOY_DESK_SECRET, lease.payload()))
         self.pool[chapter_id] -= plays
         self.leases[lease.lease_id] = LeaseRecord(lease=lease)
+        self._index_lease(lease)
         self._log(
             f"ISSUE {lease.lease_id} ch={chapter_id} dev={device_id} "
             f"borrower={borrower_id} plays={plays} scope={scope.value} "
@@ -335,6 +419,11 @@ class Desk:
             return DeskResult(False, "refused: lease already closed")
         if rec.lease.scope == LeaseScope.FRONT_PREVIEW:
             return DeskResult(False, "refused: nothing to transfer from a preview-only lease")
+        if new_borrower_id in self.blocked_borrowers:
+            return DeskResult(
+                False,
+                f"refused: target borrower {new_borrower_id!r} may no longer hold a lease",
+            )
 
         consumed = proof.plays_consumed
         remaining = rec.lease.plays_total - consumed
@@ -361,6 +450,7 @@ class Desk:
         )
         new_lease = replace(new_lease, signature=mac(TOY_DESK_SECRET, new_lease.payload()))
         self.leases[new_lease.lease_id] = LeaseRecord(lease=new_lease)
+        self._index_lease(new_lease)
         self._log(
             f"TRANSFER {proof.lease_id}->{new_lease.lease_id} ch={new_lease.chapter_id} "
             f"from={proof.device_id} to={to_device_id} consumed={consumed} "

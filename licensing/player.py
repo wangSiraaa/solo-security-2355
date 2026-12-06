@@ -325,6 +325,35 @@ class Player:
         st = self._state(lease_id)
         return sorted(st.cache.keys()) if st else []
 
+    def purge_personal_data(self, lease_id: str, seal_first: bool = True) -> bool:
+        """Erase the listener's personal footprints for a lease.
+
+        Everything that could re-expose *what they heard* is wiped: the cached
+        segment texts and the play-by-play log. The non-rollback counter, the
+        seal flag and the binding (lease/chapter/device) are deliberately kept,
+        because a late sealed return proof must still be constructible to free
+        the remaining credits. If the lease is still open we seal it first so the
+        device can never open again once its personal history is gone.
+        """
+        st = self._state(lease_id)
+        if st is None:
+            return False
+        if seal_first:
+            self.seal(lease_id)
+        st.cache = {}
+        st.log = [
+            PlayEvent(self.clock.now(), EventKind.SEAL, None,
+                      "personal data purged; counter retained for settlement only")
+        ]
+        st.open_seg = None
+        st.paused = False
+        st.paused_at = None
+        self._emit(
+            f"PURGED personal data for {lease_id}: cache and history gone; "
+            f"counter={st.plays_consumed} sealed={st.sealed} retained"
+        )
+        return True
+
     def sealed_report(self, lease_id: str) -> Dict:
         """What an OFFLINE device can show on its own screen at the desk.
 

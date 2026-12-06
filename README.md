@@ -6,9 +6,52 @@ players share **no state** except what passes through the desk. Everything runs
 on a simulated clock with toy HMACs — **no real keys, no real time**.
 
 ```bash
-python3 -m licensing.demo      # narrated, scenarised walkthrough
+python3 -m licensing.demo            # narrated, scenarised walkthrough
+python3 -m licensing.demo_erasure    # account cancellation / erasure walkthrough
 python3 -m unittest discover -s tests -v
 ```
+
+## Reader un-registration (注销) without losing obligations
+
+A reader may leave and demand that the librarian's searchable private footprints
+disappear, while their old player is still holding leases. The
+`licensing.cancellation.CancellationService` handles this **independently of the
+desk**: it holds its own processing authority, its own application scope, its
+own audit trail, and afterwards exposes only one minimal reconciliation entry —
+an **opaque obligation token**, never the person's name.
+
+For each lease left behind it writes an anonymised **obligation stub** (chapter,
+device, reservation size, proven counter, expected receipt). The three cases
+leave different residues:
+
+| State when the application is filed                          | Stub state        | What still works                                             |
+|--------------------------------------------------------------|-------------------|--------------------------------------------------------------|
+| `SETTLED` (valid sealed proof already seen)                  | `fulfilled`       | nothing pending; erasure completes at once                   |
+| `LIMITED` (device sealed, provisional, proof still missing)  | `awaiting-proof`  | the late **device-signed** proof reconciles via the token    |
+| `PENDING` / still active (not sealed; device missing)         | `awaiting-seal`   | nothing reclaimed until a seal; trusted recovery settles     |
+
+Guarantees the tests pin down:
+
+- **Personal footprints go, obligations stay.** The desk's borrower index drops
+  the identity, the lease's borrower link is rewritten to an opaque marker (and
+  re-signed), and the name is scrubbed from audit lines. Counters, reservations
+  and the chapter pool are never touched, so `available + reserved/spent ==
+  total` still holds on every chapter.
+- **No re-exposure and no new borrowing.** The identity is blocked; a recovered
+  device is sealed and its cache/play-log purged (`Player.purge_personal_data`),
+  keeping only the non-rollback counter needed to build a proof. After recovery
+  the person stays unsearchable.
+- **The device attests the late receipt, not the erased person.** A legal
+  chapter return slip is the ordinary sealed `ReturnProof`; `reconcile(token,
+  proof)` runs normal desk settlement keyed by the opaque token, and a LIMITED
+  provisional release is reconciled (never double-counted).
+- **A lost device never blocks the stock-take.** `daily_inventory()` always
+  runs, reports conservation and lists exactly the waiting obligations.
+- **Guardian withdrawal differs only in identity retention.** A
+  `GUARDIAN_WITHDRAWAL` blocks new borrowing and suspends personal search but
+  keeps the subject link for lawful audit; the same return record reconciles
+  through the same token path. An `ERASURE` drops the subject link once every
+  obligation is fulfilled.
 
 ## The chosen policy (one of the two offered)
 
